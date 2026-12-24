@@ -37,11 +37,12 @@ Claude Code generated Readme below:
 - Shade: draw an outline and the enclosed area fills as you go.
 - Eyedropper.
 
-**Ruler and compass**
+**Ruler, square and compass**
 - Ruler: a straight edge you place on the page. The pen can't cross it, so a stroke run along it comes out straight, with normal pressure response. Either long edge and both ends work.
+- Square: two straight edges at a right angle, like the head of a drafting machine. Move it by the corner, turn it or change either arm's length by its end.
 - Compass: set a centre and radius, and strokes follow the circle.
-- With a drawing tool active, drag the grip on the ruler to slide it. With snap on it steps by the grid spacing, for evenly spaced hatching.
-- Both follow point snap and angle snap while you position them.
+- With a drawing tool active, drag the grip on the ruler or square to slide it. With snap on it steps by the grid spacing, for evenly spaced hatching.
+- All three follow point snap and angle snap while you position them.
 
 **Vector shapes and text**
 - Line, rectangle, circle, ellipse. Move, scale and rotate them after drawing.

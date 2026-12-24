@@ -253,7 +253,7 @@ class MainActivity : AppCompatActivity() {
     // Tool-rail tile geometry. Sized so every tool fits on screen at
     // once — see toolTile() for the height budget. Adding a rail entry
     // eats ~40dp of the remaining headroom.
-    private val kRailTileSizeDp = 38
+    private val kRailTileSizeDp = 36
     private val kRailTilePadDp  = 6
     // Brush-alpha mapping: invert the dab-accumulation curve so the
     // slider position equals target *stroke* opacity (not per-dab α).
@@ -443,7 +443,8 @@ class MainActivity : AppCompatActivity() {
         guideOverlay = GuideOverlayView(this, guides,
             docToView = { x, y, out -> canvas.docToView(x, y, out) },
             viewScale = { canvas.currentViewScale },
-            rulerGrip = { out -> canvas.rulerGripDoc(out) })
+            rulerGrip = { out -> canvas.rulerGripDoc(out) },
+            squareGrip = { out -> canvas.squareGripDoc(out) })
         bodyContainer.addView(guideOverlay, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT))
@@ -684,6 +685,7 @@ class MainActivity : AppCompatActivity() {
         // Drafting guides. Tap selects the tool (and shows the guide);
         // tapping the active tile again shows / hides the guide.
         rail.addView(makeRailGuideTile(Tool.RULER,   R.drawable.ic_ruler,   "ruler"))
+        rail.addView(makeRailGuideTile(Tool.SQUARE,  R.drawable.ic_square,  "square"))
         rail.addView(makeRailGuideTile(Tool.COMPASS, R.drawable.ic_compass, "compass"))
 
         rail.addView(railRule())
@@ -784,11 +786,13 @@ class MainActivity : AppCompatActivity() {
      *
      * Geometry is sized so the whole rail fits the MovinkPad's 822dp
      * landscape height without scrolling — a rail you have to scroll
-     * hides tools and costs a gesture mid-sketch. The 26dp content box
-     * still exceeds the icons' 24dp intrinsic size, so trimming the
-     * tile trims dead space only; CENTER_INSIDE never upscales, so the
+     * hides tools and costs a gesture mid-sketch. The 24dp content box
+     * just fits the icons' 24dp intrinsic size, so this is as small as
+     * the tile goes without shrinking the glyphs; CENTER_INSIDE never upscales, so the
      * glyphs render at exactly the same size they did at 44dp.
-     * Budget: 17 tiles x 40dp pitch + rules/labels ~= 765dp.
+     * Budget: 18 tiles x 38dp pitch + rules/labels ~= 770dp. (The tile
+     * went from 38dp to 36dp when the square was added; at 6dp padding
+     * that leaves exactly the 24dp the icons need.)
      */
     private fun toolTile(iconRes: Int, label: String,
                          isToggle: Boolean,
@@ -826,6 +830,7 @@ class MainActivity : AppCompatActivity() {
         currentToolMirror = tool
         if (::guideOverlay.isInitialized) {
             guideOverlay.showRulerHandles   = tool == Tool.RULER
+            guideOverlay.showSquareHandles  = tool == Tool.SQUARE
             guideOverlay.showCompassHandles = tool == Tool.COMPASS
             // The ruler's pen grip shows only for the stroke tools.
             guideOverlay.invalidate()
@@ -862,6 +867,7 @@ class MainActivity : AppCompatActivity() {
             Tool.SELECT_LASSO -> "lasso"
             Tool.RULER        -> "ruler"
             Tool.COMPASS      -> "compass"
+            Tool.SQUARE       -> "square"
         }
 
     // ====================================================================
@@ -5174,6 +5180,11 @@ class MainActivity : AppCompatActivity() {
                 val r = guides.ruler
                 val deg = Math.round(r.displayAngleDeg() * 10f) / 10f
                 "ruler: ${deg}° · ${lengthLabel(r.length)}"
+            }
+            Tool.SQUARE -> {
+                val q = guides.square
+                val deg = Math.round(q.displayAngleDeg() * 10f) / 10f
+                "square: ${deg}° · ${Math.round(q.len1)} × ${Math.round(q.len2)} px"
             }
             Tool.COMPASS -> "compass: r ${lengthLabel(guides.compass.radius)}"
             else -> return

@@ -162,7 +162,8 @@ enum class Tool(val nativeId: Int) {
     // compass (Guides.kt); the constraint they impose is applied to the
     // raster stroke tools' samples in handleStrokeEvent.
     RULER      (-1),
-    COMPASS    (-1);
+    COMPASS    (-1),
+    SQUARE     (-1);
 
     /** Shape-type code passed to NativeRenderer for shape tools. */
     val shapeType: Int
@@ -900,6 +901,7 @@ class DrawingSurfaceView @JvmOverloads constructor(
         // The guide tools position things like a shape tool does, so the
         // middle button means angle snap for them too.
         val isGuideTool = currentTool == Tool.RULER || currentTool == Tool.COMPASS
+                       || currentTool == Tool.SQUARE
         if (activeIsVector || isShapeTool || isGuideTool) {
             angleSnapEnabled = !angleSnapEnabled
             Log.i("DrawingApp",
@@ -1182,7 +1184,7 @@ class DrawingSurfaceView @JvmOverloads constructor(
                     guides.endStroke()
                 }
             }
-            Tool.RULER, Tool.COMPASS -> {
+            Tool.RULER, Tool.COMPASS, Tool.SQUARE -> {
                 // Keep wherever the drag got to; a pinch just ends it.
                 endGuideDrag()
             }
@@ -1431,7 +1433,7 @@ class DrawingSurfaceView @JvmOverloads constructor(
             Tool.BRUSH, Tool.ERASER, Tool.SHADE -> handleStrokeEvent(r, event)
             Tool.BUCKET             -> handleBucketEvent(event)
             Tool.TEXT               -> handleTextEvent(r, event)
-            Tool.RULER, Tool.COMPASS -> handleGuideEvent(event)
+            Tool.RULER, Tool.COMPASS, Tool.SQUARE -> handleGuideEvent(event)
             Tool.SELECT             -> handleSelectEvent(r, event)
             // The marquee/rectangle and lasso selection tools dispatch
             // by active layer type: raster → lift pixels into a
@@ -2199,10 +2201,10 @@ class DrawingSurfaceView @JvmOverloads constructor(
         return true
     }
 
-    // ---- Drafting guides (ruler / compass) ----------------------------
+    // ---- Drafting guides (ruler / square / compass) -------------------
     //
     // The model and the stroke constraint live in Guides.kt; this is the
-    // RULER / COMPASS tool gesture that positions them. MainActivity owns
+    // RULER / SQUARE / COMPASS tool gesture that positions them. MainActivity owns
     // the Guides instance (it persists it per document) and hands it in.
 
     /** Shared with MainActivity, which loads / saves it per document. */
@@ -2215,7 +2217,8 @@ class DrawingSurfaceView @JvmOverloads constructor(
 
     private enum class GuideDrag {
         NONE, RULER_NEW, RULER_END0, RULER_END1, RULER_BODY,
-        COMPASS_NEW, COMPASS_CENTER, COMPASS_RADIUS
+        COMPASS_NEW, COMPASS_CENTER, COMPASS_RADIUS,
+        SQUARE_NEW, SQUARE_CORNER, SQUARE_END1, SQUARE_END2, SQUARE_BODY
     }
     private var guideDrag = GuideDrag.NONE
     /** Live guide drag in progress (status bar shows a readout). */
@@ -2231,6 +2234,9 @@ class DrawingSurfaceView @JvmOverloads constructor(
     // Geometry at pen-down: ruler p0/p1 or compass centre / handle.
     private var gOrigAx = 0f; private var gOrigAy = 0f
     private var gOrigBx = 0f; private var gOrigBy = 0f
+    // Square at pen-down: corner in gOrigA, plus these.
+    private var gOrigAngle = 0f
+    private var gOrigLen1 = 0f; private var gOrigLen2 = 0f
     private val gTmp = FloatArray(6)
     private val gView = FloatArray(2)
     private val gSnap = FloatArray(3)
@@ -2265,8 +2271,11 @@ class DrawingSurfaceView @JvmOverloads constructor(
                 gMoved = false
                 snapGuidePoint(px, py)
                 gDownSnapX = gSnap[0]; gDownSnapY = gSnap[1]
-                guideDrag = if (currentTool == Tool.RULER) pickRulerDrag(event)
-                            else pickCompassDrag(event)
+                guideDrag = when (currentTool) {
+                    Tool.RULER  -> pickRulerDrag(event)
+                    Tool.SQUARE -> pickSquareDrag(event)
+                    else        -> pickCompassDrag(event)
+                }
                 lastDraggedGuide = currentTool
             }
             MotionEvent.ACTION_MOVE -> {
@@ -2306,6 +2315,39 @@ class DrawingSurfaceView @JvmOverloads constructor(
         }
         // Empty canvas: a drag lays down a new ruler along the drag.
         return GuideDrag.RULER_NEW
+    }
+
+    private fun pickSquareDrag(event: MotionEvent): GuideDrag {
+        val q = guides.square
+        if (q.visible && q.valid) {
+            gOrigAx = q.cx; gOrigAy = q.cy
+            gOrigAngle = q.angle; gOrigLen1 = q.len1; gOrigLen2 = q.len2
+            val hit = guideHitViewPx
+            val d1 = viewDist(q.end1X, q.end1Y, event.x, event.y)
+            val d2 = viewDist(q.end2X, q.end2Y, event.x, event.y)
+            val dc = viewDist(q.cx, q.cy, event.x, event.y)
+            // Arm ends before the corner: with a short arm they overlap,
+            // and the corner can still be moved by dragging the body.
+            if (d1 <= hit && d1 <= d2) return GuideDrag.SQUARE_END1
+            if (d2 <= hit) return GuideDrag.SQUARE_END2
+            if (dc <= hit) return GuideDrag.SQUARE_CORNER
+            if (q.containsLocal(q.localT(gDownX, gDownY), q.localS(gDownX, gDownY))) {
+                return GuideDrag.SQUARE_BODY
+            }
+        }
+        // Empty canvas: a drag lays down a new square, corner first.
+        return GuideDrag.SQUARE_NEW
+    }
+
+    /** Where a dragged arm end goes: a snap target if one is in reach,
+     *  else along a snapped angle from the corner, else the raw point.
+     *  Result in gSnap[0..1]. */
+    private fun snapArmEnd(cx: Float, cy: Float, tx: Float, ty: Float) {
+        if (snapGuidePoint(tx, ty)) return
+        if (angleSnapEnabled) {
+            val a = applyAngleSnap(cx, cy, tx, ty)
+            gSnap[0] = a.x; gSnap[1] = a.y
+        }
     }
 
     private fun pickCompassDrag(event: MotionEvent): GuideDrag {
@@ -2398,6 +2440,61 @@ class DrawingSurfaceView @JvmOverloads constructor(
                 c.radius = rad
                 c.handleAngle = atan2(gSnap[1] - c.cy, gSnap[0] - c.cx)
             }
+            GuideDrag.SQUARE_NEW, GuideDrag.SQUARE_END1 -> {
+                // Arm 1's end sets the angle and that arm's length; the
+                // corner stays put.
+                val q = guides.square
+                val isNew = guideDrag == GuideDrag.SQUARE_NEW
+                val ccx = if (isNew) gDownSnapX else gOrigAx
+                val ccy = if (isNew) gDownSnapY else gOrigAy
+                if (isNew) snapArmEnd(ccx, ccy, px, py)
+                else snapArmEnd(ccx, ccy,
+                    gOrigAx + cos(gOrigAngle) * gOrigLen1 + ddx,
+                    gOrigAy + sin(gOrigAngle) * gOrigLen1 + ddy)
+                val len = hypot(gSnap[0] - ccx, gSnap[1] - ccy)
+                if (len < 1f) return
+                q.cx = ccx; q.cy = ccy
+                q.angle = atan2(gSnap[1] - ccy, gSnap[0] - ccx)
+                q.len1 = len
+                if (isNew) {
+                    // A fresh square gets the proportions of a drafting
+                    // head: second arm a bit shorter than the first.
+                    q.len2 = len * 0.6f
+                    q.width = RulerGuide.kDefaultWidthDoc
+                    q.visible = true
+                }
+            }
+            GuideDrag.SQUARE_END2 -> {
+                // Arm 2's end sets its own length and turns the whole
+                // square (arm 1 stays a quarter turn behind it).
+                val q = guides.square
+                snapArmEnd(gOrigAx, gOrigAy,
+                    gOrigAx - sin(gOrigAngle) * gOrigLen2 + ddx,
+                    gOrigAy + cos(gOrigAngle) * gOrigLen2 + ddy)
+                val len = hypot(gSnap[0] - gOrigAx, gSnap[1] - gOrigAy)
+                if (len < 1f) return
+                q.angle = atan2(gSnap[1] - gOrigAy, gSnap[0] - gOrigAx) -
+                          (Math.PI / 2).toFloat()
+                q.len2 = len
+            }
+            GuideDrag.SQUARE_CORNER, GuideDrag.SQUARE_BODY -> {
+                // Move, angle and lengths fixed. The corner snaps first
+                // (both working edges pass through it), then either end.
+                val q = guides.square
+                var ox = ddx; var oy = ddy
+                val e1x = gOrigAx + cos(gOrigAngle) * gOrigLen1
+                val e1y = gOrigAy + sin(gOrigAngle) * gOrigLen1
+                val e2x = gOrigAx - sin(gOrigAngle) * gOrigLen2
+                val e2y = gOrigAy + cos(gOrigAngle) * gOrigLen2
+                if (snapGuidePoint(gOrigAx + ox, gOrigAy + oy)) {
+                    ox = gSnap[0] - gOrigAx; oy = gSnap[1] - gOrigAy
+                } else if (snapGuidePoint(e1x + ox, e1y + oy)) {
+                    ox = gSnap[0] - e1x; oy = gSnap[1] - e1y
+                } else if (snapGuidePoint(e2x + ox, e2y + oy)) {
+                    ox = gSnap[0] - e2x; oy = gSnap[1] - e2y
+                }
+                q.cx = gOrigAx + ox; q.cy = gOrigAy + oy
+            }
             GuideDrag.NONE -> {}
         }
     }
@@ -2417,23 +2514,32 @@ class DrawingSurfaceView @JvmOverloads constructor(
         onGuidesChanged?.invoke(true)
     }
 
-    /** Rail tile for RULER / COMPASS. Not the current tool: switch to
-     *  it and make sure its guide is showing (placing a default one, or
-     *  bringing an off-screen one back into view). Already the current
-     *  tool: show / hide the guide. */
+    private fun guideVisible(tool: Tool): Boolean = when (tool) {
+        Tool.RULER  -> guides.ruler.visible
+        Tool.SQUARE -> guides.square.visible
+        else        -> guides.compass.visible
+    }
+    private fun setGuideVisible(tool: Tool, v: Boolean) {
+        when (tool) {
+            Tool.RULER  -> guides.ruler.visible = v
+            Tool.SQUARE -> guides.square.visible = v
+            else        -> guides.compass.visible = v
+        }
+    }
+
+    /** Rail tile for RULER / SQUARE / COMPASS. Not the current tool:
+     *  switch to it and make sure its guide is showing (placing a default
+     *  one, or bringing an off-screen one back into view). Already the
+     *  current tool: show / hide the guide. */
     fun onGuideToolTapped(tool: Tool) {
-        if (tool != Tool.RULER && tool != Tool.COMPASS) return
-        val isRuler = tool == Tool.RULER
+        if (tool != Tool.RULER && tool != Tool.COMPASS && tool != Tool.SQUARE) return
         if (currentTool == tool) {
-            if (isRuler) guides.ruler.visible = !guides.ruler.visible
-            else guides.compass.visible = !guides.compass.visible
-            if ((isRuler && guides.ruler.visible) || (!isRuler && guides.compass.visible)) {
-                placeGuideInView(isRuler)
-            }
+            setGuideVisible(tool, !guideVisible(tool))
+            if (guideVisible(tool)) placeGuideInView(tool)
         } else {
             setTool(tool)
-            if (isRuler) guides.ruler.visible = true else guides.compass.visible = true
-            placeGuideInView(isRuler)
+            setGuideVisible(tool, true)
+            placeGuideInView(tool)
         }
         onGuidesChanged?.invoke(true)
     }
@@ -2441,35 +2547,53 @@ class DrawingSurfaceView @JvmOverloads constructor(
     /** A just-shown guide that's degenerate (never placed) gets a default
      *  one in the middle of the visible canvas; one whose centre is
      *  off-screen is moved there, keeping its angle / length / radius. */
-    private fun placeGuideInView(isRuler: Boolean) {
+    private fun placeGuideInView(tool: Tool) {
         val (cx, cy) = viewCenterDoc()
         val visW = (width - visibleLeftInset).coerceAtLeast(1) / viewScale
         val visH = height.coerceAtLeast(1) / viewScale
-        if (isRuler) {
-            val r = guides.ruler
-            if (r.length < 1f) {
-                // Horizontal on screen, 60% of the visible width.
-                val half = visW * 0.3f
-                val ux = cos(-viewRotation); val uy = sin(-viewRotation)
-                r.x0 = cx - ux * half; r.y0 = cy - uy * half
-                r.x1 = cx + ux * half; r.y1 = cy + uy * half
-                r.width = RulerGuide.kDefaultWidthDoc
-            } else {
-                val mx = (r.x0 + r.x1) * 0.5f
-                val my = (r.y0 + r.y1) * 0.5f
-                if (!docPointOnScreen(mx, my)) {
-                    val ox = cx - mx; val oy = cy - my
-                    r.x0 += ox; r.y0 += oy; r.x1 += ox; r.y1 += oy
+        when (tool) {
+            Tool.RULER -> {
+                val r = guides.ruler
+                if (r.length < 1f) {
+                    // Horizontal on screen, 60% of the visible width.
+                    val half = visW * 0.3f
+                    val ux = cos(-viewRotation); val uy = sin(-viewRotation)
+                    r.x0 = cx - ux * half; r.y0 = cy - uy * half
+                    r.x1 = cx + ux * half; r.y1 = cy + uy * half
+                    r.width = RulerGuide.kDefaultWidthDoc
+                } else {
+                    val mx = (r.x0 + r.x1) * 0.5f
+                    val my = (r.y0 + r.y1) * 0.5f
+                    if (!docPointOnScreen(mx, my)) {
+                        val ox = cx - mx; val oy = cy - my
+                        r.x0 += ox; r.y0 += oy; r.x1 += ox; r.y1 += oy
+                    }
                 }
             }
-        } else {
-            val c = guides.compass
-            if (c.radius < 1f) {
-                c.cx = cx; c.cy = cy
-                c.radius = minOf(visW, visH) * 0.2f
-                c.handleAngle = -viewRotation
-            } else if (!docPointOnScreen(c.cx, c.cy)) {
-                c.cx = cx; c.cy = cy
+            Tool.SQUARE -> {
+                val q = guides.square
+                if (!q.valid) {
+                    // Corner a little up-left of centre, arm 1 to the
+                    // right and arm 2 down, as seen on screen.
+                    val l1 = minOf(visW, visH) * 0.4f
+                    q.angle = -viewRotation
+                    q.len1 = l1; q.len2 = l1 * 0.6f
+                    q.width = RulerGuide.kDefaultWidthDoc
+                    q.cx = cx - q.ux * l1 * 0.4f - q.nx * q.len2 * 0.4f
+                    q.cy = cy - q.uy * l1 * 0.4f - q.ny * q.len2 * 0.4f
+                } else if (!docPointOnScreen(q.cx, q.cy)) {
+                    q.cx = cx; q.cy = cy
+                }
+            }
+            else -> {
+                val c = guides.compass
+                if (c.radius < 1f) {
+                    c.cx = cx; c.cy = cy
+                    c.radius = minOf(visW, visH) * 0.2f
+                    c.handleAngle = -viewRotation
+                } else if (!docPointOnScreen(c.cx, c.cy)) {
+                    c.cx = cx; c.cy = cy
+                }
             }
         }
     }
@@ -2503,7 +2627,7 @@ class DrawingSurfaceView @JvmOverloads constructor(
     var pointSnapEnabled: Boolean = true
 
     /** Guide most recently moved by a drag, for the status readout:
-     *  Tool.RULER, Tool.COMPASS or null. */
+     *  Tool.RULER, Tool.SQUARE, Tool.COMPASS or null. */
     var lastDraggedGuide: Tool? = null
         private set
 
@@ -2564,12 +2688,56 @@ class DrawingSurfaceView @JvmOverloads constructor(
         return true
     }
 
+    // The square's grip sits in the middle of its corner block. Dragging
+    // it moves the square with its angle fixed; with point snap on, the
+    // movement along each arm steps by the grid pitch.
+    private var gripOnSquare = false
+    private var gripQ0x = 0f; private var gripQ0y = 0f
+
+    /** Square grip centre (doc-px) into out[0..1]; false when there is
+     *  none (tool, hidden square, or the corner is off screen). */
+    fun squareGripDoc(out: FloatArray): Boolean {
+        val q = guides.square
+        if (!currentTool.isRasterStroke || !q.visible || !q.valid) return false
+        val h = q.width * 0.5f
+        val gx = q.cx + (q.ux + q.nx) * h
+        val gy = q.cy + (q.uy + q.ny) * h
+        if (!gripDragging && !docPointOnScreen(gx, gy)) return false
+        out[0] = gx; out[1] = gy
+        return true
+    }
+
+    private fun slideSquare(dx: Float, dy: Float) {
+        val q = guides.square
+        var along = dx * q.ux + dy * q.uy
+        var side  = dx * q.nx + dy * q.ny
+        val step = gridSpacingDoc
+        if (pointSnapEnabled && step >= 1f) {
+            along = kotlin.math.round(along / step) * step
+            side  = kotlin.math.round(side / step) * step
+        }
+        q.cx = gripQ0x + q.ux * along + q.nx * side
+        q.cy = gripQ0y + q.uy * along + q.ny * side
+    }
+
     /** Pen events for a raster stroke tool, before the stroke path.
-     *  True = the grip took this event. */
+     *  True = a grip (ruler's or square's) took this event. */
     private fun handleRulerGrip(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 if (event.getToolType(0) != MotionEvent.TOOL_TYPE_STYLUS) return false
+                val gripHit = GuideOverlayView.kGripHitDp * resources.displayMetrics.density
+                if (squareGripDoc(gripTmp)
+                    && viewDist(gripTmp[0], gripTmp[1], event.x, event.y) <= gripHit) {
+                    viewToDoc(event.x, event.y, tmpDoc)
+                    gripDownX = tmpDoc[0]; gripDownY = tmpDoc[1]
+                    gripQ0x = guides.square.cx; gripQ0y = guides.square.cy
+                    gripOnSquare = true
+                    gripDragging = true
+                    lastDraggedGuide = Tool.SQUARE
+                    onGuidesChanged?.invoke(false)
+                    return true
+                }
                 if (!rulerGripDoc(gripTmp)) return false
                 val gx = gripTmp[0]; val gy = gripTmp[1]
                 val hit = GuideOverlayView.kGripHitDp * resources.displayMetrics.density
@@ -2580,6 +2748,7 @@ class DrawingSurfaceView @JvmOverloads constructor(
                 viewToDoc(event.x, event.y, tmpDoc)
                 gripDownX = tmpDoc[0]; gripDownY = tmpDoc[1]
                 gripR0x0 = r.x0; gripR0y0 = r.y0; gripR0x1 = r.x1; gripR0y1 = r.y1
+                gripOnSquare = false
                 gripDragging = true
                 lastDraggedGuide = Tool.RULER
                 onGuidesChanged?.invoke(false)
@@ -2588,7 +2757,8 @@ class DrawingSurfaceView @JvmOverloads constructor(
             MotionEvent.ACTION_MOVE -> {
                 if (!gripDragging) return false
                 viewToDoc(event.x, event.y, tmpDoc)
-                slideRuler(tmpDoc[0] - gripDownX, tmpDoc[1] - gripDownY)
+                if (gripOnSquare) slideSquare(tmpDoc[0] - gripDownX, tmpDoc[1] - gripDownY)
+                else slideRuler(tmpDoc[0] - gripDownX, tmpDoc[1] - gripDownY)
                 onGuidesChanged?.invoke(false)
                 return true
             }

@@ -13,8 +13,8 @@ import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.sin
 
-// Drafting guides: a ruler (straight edge) and a compass, both physical
-// stand-ins that constrain the raster stroke tools (brush / eraser /
+// Drafting guides: a ruler (straight edge), a square (two straight edges
+// at a right angle) and a compass, all physical stand-ins that constrain the raster stroke tools (brush / eraser /
 // shade) without changing anything about how a stroke is drawn.
 //
 // Everything here is doc-px and pure Kotlin. The constraint is applied
@@ -98,11 +98,66 @@ class CompassGuide {
         abs(hypot(px - cx, py - cy) - radius)
 }
 
+/** Square (right-angle ruler, like the head of a drafting machine): two
+ *  arms meeting at a corner. Arm 1 runs from the corner along `angle`
+ *  for `len1`; arm 2 runs along the perpendicular (n = (-u.y, u.x), y
+ *  down) for `len2`. Both bodies are `width` wide and lie inside the
+ *  angle, so the two OUTER edges are the lines through the corner along
+ *  u and n — snap the corner to a point and both working edges pass
+ *  through it — and the inner edges meet at the inside corner. The
+ *  mirror-image square is the same thing with the arm lengths swapped
+ *  and a quarter turn, so there is no separate flip. */
+class SquareGuide {
+    var visible = false
+    var cx = 0f; var cy = 0f
+    var angle = 0f
+    var len1 = 0f; var len2 = 0f
+    var width = RulerGuide.kDefaultWidthDoc
+
+    val ux: Float get() = cos(angle)
+    val uy: Float get() = sin(angle)
+    val nx: Float get() = -sin(angle)
+    val ny: Float get() = cos(angle)
+    val end1X: Float get() = cx + ux * len1
+    val end1Y: Float get() = cy + uy * len1
+    val end2X: Float get() = cx + nx * len2
+    val end2Y: Float get() = cy + ny * len2
+    val valid: Boolean get() = len1 >= 1f && len2 >= 1f
+
+    /** (t, s) of a doc point along arm 1 / arm 2 from the corner. */
+    fun localT(px: Float, py: Float): Float = (px - cx) * ux + (py - cy) * uy
+    fun localS(px: Float, py: Float): Float = (px - cx) * nx + (py - cy) * ny
+
+    /** Is local (t, s) on either arm's body, grown by `slop`? */
+    fun containsLocal(t: Float, s: Float, slop: Float = 0f): Boolean =
+        (t >= -slop && t <= len1 + slop && s >= -slop && s <= width + slop) ||
+        (t >= -slop && t <= width + slop && s >= -slop && s <= len2 + slop)
+
+    /** Doc-px distance to the L-shaped body (0 inside). */
+    fun distanceTo(px: Float, py: Float): Float {
+        val t = localT(px, py); val s = localS(px, py)
+        fun rectDist(t1: Float, s1: Float): Float {
+            val dt = when { t < 0f -> -t; t > t1 -> t - t1; else -> 0f }
+            val ds = when { s < 0f -> -s; s > s1 -> s - s1; else -> 0f }
+            return hypot(dt, ds)
+        }
+        return minOf(rectDist(len1, width), rectDist(width, len2))
+    }
+
+    /** Arm 1's direction as a display angle: degrees in [0, 360),
+     *  0 = right, 90 = up. */
+    fun displayAngleDeg(): Float {
+        val a = Math.toDegrees(-angle.toDouble()).toFloat()
+        return ((a % 360f) + 360f) % 360f
+    }
+}
+
 class Guides {
     val ruler = RulerGuide()
     val compass = CompassGuide()
+    val square = SquareGuide()
 
-    val anyVisible: Boolean get() = ruler.visible || compass.visible
+    val anyVisible: Boolean get() = ruler.visible || compass.visible || square.visible
 
     // ---- Stroke constraint ---------------------------------------------
     //
@@ -110,71 +165,87 @@ class Guides {
     // (real and predicted) of that stroke. The per-stroke snapshot of the
     // geometry means a guide edit can't move a stroke mid-flight.
     //
-    // The ruler is a solid rectangle the pen can't enter, from any side.
-    // It's solved as a sliding contact in ruler-local (t, s) coordinates:
-    // each sample moves the pen from where it last was towards the raw
-    // point; if that path enters the body, the pen stops on the face it
-    // hit and slides along it (the raw point projected onto that face).
-    // Pulling away, or rounding a corner, is free. That makes the edge a
+    // The ruler and the square are solid bodies the pen can't enter, from
+    // any side: one rectangle for the ruler, two (one per arm) for the
+    // square. It's solved as a sliding contact: each sample moves the pen
+    // from where it last was towards the raw point; if that path enters a
+    // rectangle, the pen stops on the face it hit and slides along it
+    // (the raw point projected onto that face). Pulling away, or rounding
+    // an outside corner, is free; in the square's inside corner the slide
+    // along one arm stops against the other. That makes an edge a
     // straight line to draw along, and an end a wall rather than a
     // teleport onto the nearer long edge.
+    //
+    // Doubles throughout: the pen is kept in doc coordinates (two
+    // rectangles share it), and float32 at page-sized coordinates would
+    // leave a pen "on" a face a rounding error inside it.
 
-    private enum class Mode { NONE, RULER, COMPASS }
+    private enum class Mode { NONE, SOLID, COMPASS }
     private var mode = Mode.NONE
-    // Snapshot of the active guide (ruler: origin, axes, length, width;
-    // compass: centre, radius).
+    // Snapshot of the solid body: per rectangle an origin, a unit axis u
+    // (length `len`), a unit axis n (extent `wid`); the body is
+    // 0 <= t <= len, 0 <= s <= wid in that frame.
+    private var nRects = 0
+    private val rOx = DoubleArray(2); private val rOy = DoubleArray(2)
+    private val rUx = DoubleArray(2); private val rUy = DoubleArray(2)
+    private val rNx = DoubleArray(2); private val rNy = DoubleArray(2)
+    private val rLen = DoubleArray(2); private val rWid = DoubleArray(2)
+    // Compass snapshot.
     private var sx0 = 0f; private var sy0 = 0f
-    private var sux = 0f; private var suy = 0f
-    private var snx = 0f; private var sny = 0f
-    private var sLen = 0f; private var sWidth = 0f
     private var sR = 0f
     // Contact state, advanced by real samples only. Predicted samples
     // run from a copy so the revert-and-replace of the predicted tail
     // can't leave the solver somewhere the pen never really went.
-    // Ruler: pen position in local (t, s). Compass: last direction, for
-    // a sample that lands exactly on the centre.
-    private var penT = 0f; private var penS = 0f
+    // Solid: pen position (doc). Compass: last direction, for a sample
+    // that lands exactly on the centre.
+    private var penX = 0.0; private var penY = 0.0
     private var lastDirX = 1f; private var lastDirY = 0f
     private val tmp = FloatArray(6)
-    private val out2 = FloatArray(2)
-    private val lbP = FloatArray(4)
-    private val lbQ = FloatArray(4)
+    private val lbP = DoubleArray(4)
+    private val lbQ = DoubleArray(4)
+    // Results of the helpers below (no allocation per sample).
+    private var hitRect = -1; private var hitFace = -1; private var hitU = 0.0
+    private var outX = 0.0; private var outY = 0.0
 
     val strokeConstrained: Boolean get() = mode != Mode.NONE
 
-    /** Pen-down at doc (x, y): pick the guide. A pen-down far from both
-     *  still gets constrained (a ruler on the desk blocks a stroke no
-     *  matter where it started); when both guides are showing, the
-     *  nearer one wins. */
+    private fun setRect(i: Int, ox: Float, oy: Float, ux: Float, uy: Float,
+                        nx: Float, ny: Float, len: Float, wid: Float) {
+        rOx[i] = ox.toDouble(); rOy[i] = oy.toDouble()
+        rUx[i] = ux.toDouble(); rUy[i] = uy.toDouble()
+        rNx[i] = nx.toDouble(); rNy[i] = ny.toDouble()
+        rLen[i] = len.toDouble(); rWid[i] = wid.toDouble()
+    }
+
+    /** Pen-down at doc (x, y): pick the guide. A pen-down far from all
+     *  of them still gets constrained (a ruler on the desk blocks a
+     *  stroke no matter where it started); when several guides are
+     *  showing, the nearest one wins. */
     fun beginStroke(x: Float, y: Float) {
         mode = Mode.NONE
         val r = ruler
         val c = compass
-        val rulerOk = r.visible && r.length >= 1f
-        val compassOk = c.visible && c.radius >= 1f
-        val useRuler = when {
-            rulerOk && compassOk -> r.distanceTo(x, y, tmp) <= c.distanceTo(x, y)
-            else -> rulerOk
-        }
-        if (useRuler) {
+        val q = square
+        val dRuler = if (r.visible && r.length >= 1f) r.distanceTo(x, y, tmp)
+                     else Float.MAX_VALUE
+        val dSquare = if (q.visible && q.valid) q.distanceTo(x, y) else Float.MAX_VALUE
+        val dCompass = if (c.visible && c.radius >= 1f) c.distanceTo(x, y)
+                       else Float.MAX_VALUE
+        val best = minOf(dRuler, minOf(dSquare, dCompass))
+        if (best == Float.MAX_VALUE) return
+        if (best == dRuler) {
             if (!r.local(x, y, tmp)) return
-            sx0 = r.x0; sy0 = r.y0
-            sux = tmp[2]; suy = tmp[3]; snx = tmp[4]; sny = tmp[5]
-            sLen = r.length; sWidth = r.width
-            mode = Mode.RULER
-            penT = tmp[0]; penS = tmp[1]
-            if (insideBody(penT, penS)) {
-                // Pen-down on the body: start on the nearest face.
-                val dA = penS; val dB = sWidth - penS
-                val d0 = penT; val d1 = sLen - penT
-                when (minOf(minOf(dA, dB), minOf(d0, d1))) {
-                    dA -> penS = 0f
-                    dB -> penS = sWidth
-                    d0 -> penT = 0f
-                    else -> penT = sLen
-                }
-            }
-        } else if (compassOk) {
+            setRect(0, r.x0, r.y0, tmp[2], tmp[3], tmp[4], tmp[5], r.length, r.width)
+            nRects = 1
+            beginSolid(x, y)
+        } else if (best == dSquare) {
+            // Arm 1: corner along u, body towards +n. Arm 2: corner along
+            // n, body towards +u.
+            setRect(0, q.cx, q.cy, q.ux, q.uy, q.nx, q.ny, q.len1, q.width)
+            setRect(1, q.cx, q.cy, q.nx, q.ny, q.ux, q.uy, q.len2, q.width)
+            nRects = 2
+            beginSolid(x, y)
+        } else {
             sx0 = c.cx; sy0 = c.cy; sR = c.radius
             mode = Mode.COMPASS
             val dx = x - sx0; val dy = y - sy0
@@ -184,6 +255,32 @@ class Guides {
         }
     }
 
+    private fun beginSolid(x: Float, y: Float) {
+        mode = Mode.SOLID
+        penX = x.toDouble(); penY = y.toDouble()
+        // Pen-down on the body: start on the nearest face of the body's
+        // outline (a face point that isn't inside the other arm).
+        var bestD = Double.MAX_VALUE
+        var bx = penX; var by = penY
+        var inside = false
+        for (i in 0 until nRects) {
+            if (!insideRect(i, penX, penY)) continue
+            inside = true
+            for (face in 0 until 4) {
+                faceProject(i, face, penX, penY)
+                val cx = outX; val cy = outY
+                var blocked = false
+                for (j in 0 until nRects) {
+                    if (j != i && insideRect(j, cx, cy)) blocked = true
+                }
+                if (blocked) continue
+                val d = (cx - penX) * (cx - penX) + (cy - penY) * (cy - penY)
+                if (d < bestD) { bestD = d; bx = cx; by = cy }
+            }
+        }
+        if (inside) { penX = bx; penY = by }
+    }
+
     fun endStroke() { mode = Mode.NONE }
 
     /** Constrain the first `count` [x, y, p] triples of `xyp` in place.
@@ -191,14 +288,14 @@ class Guides {
      *  (prediction) are solved from a copy of it. */
     fun constrain(xyp: FloatArray, realCount: Int, count: Int = realCount) {
         if (mode == Mode.NONE) return
-        val keepT = penT; val keepS = penS
+        val keepX = penX; val keepY = penY
         val keepDx = lastDirX; val keepDy = lastDirY
-        var savedT = penT; var savedS = penS
+        var savedX = penX; var savedY = penY
         var savedDx = lastDirX; var savedDy = lastDirY
         for (i in 0 until count) {
             if (i == realCount) {
                 // Real samples done: remember where they left the solver.
-                savedT = penT; savedS = penS; savedDx = lastDirX; savedDy = lastDirY
+                savedX = penX; savedY = penY; savedDx = lastDirX; savedDy = lastDirY
             }
             val k = i * 3
             if (mode == Mode.COMPASS) {
@@ -209,97 +306,134 @@ class Guides {
                 xyp[k]     = sx0 + lastDirX * sR
                 xyp[k + 1] = sy0 + lastDirY * sR
             } else {
-                val dx = xyp[k] - sx0
-                val dy = xyp[k + 1] - sy0
-                stepRuler(dx * sux + dy * suy, dx * snx + dy * sny)
-                xyp[k]     = sx0 + penT * sux + penS * snx
-                xyp[k + 1] = sy0 + penT * suy + penS * sny
+                stepSolid(xyp[k].toDouble(), xyp[k + 1].toDouble())
+                xyp[k]     = penX.toFloat()
+                xyp[k + 1] = penY.toFloat()
             }
         }
         if (count > realCount) {
-            penT = savedT; penS = savedS; lastDirX = savedDx; lastDirY = savedDy
+            penX = savedX; penY = savedY; lastDirX = savedDx; lastDirY = savedDy
         } else if (realCount == 0) {
-            penT = keepT; penS = keepS; lastDirX = keepDx; lastDirY = keepDy
+            penX = keepX; penY = keepY; lastDirX = keepDx; lastDirY = keepDy
         }
     }
 
-    private fun insideBody(t: Float, s: Float): Boolean =
-        t > kEps && t < sLen - kEps && s > kEps && s < sWidth - kEps
+    private fun localT(i: Int, x: Double, y: Double): Double =
+        (x - rOx[i]) * rUx[i] + (y - rOy[i]) * rUy[i]
+    private fun localS(i: Int, x: Double, y: Double): Double =
+        (x - rOx[i]) * rNx[i] + (y - rOy[i]) * rNy[i]
 
-    /** Move the pen from (penT, penS) towards raw (qt, qs). */
-    private fun stepRuler(qt: Float, qs: Float) {
-        val face = blockingFace(penT, penS, qt, qs)
-        if (face < 0) { penT = qt; penS = qs; return }
-        // Slide: the raw point projected onto the face it hit.
-        slideOnto(face, qt, qs, out2)
-        // Past the face's end (rounding a corner): if the rest of the way
-        // is clear, the pen gets there.
-        if (blockingFace(out2[0], out2[1], qt, qs) < 0) { penT = qt; penS = qs }
-        else { penT = out2[0]; penS = out2[1] }
-    }
+    private fun insideLocal(i: Int, t: Double, s: Double): Boolean =
+        t > kEps && t < rLen[i] - kEps && s > kEps && s < rWid[i] - kEps
 
-    private fun slideOnto(face: Int, qt: Float, qs: Float, out: FloatArray) {
+    private fun insideRect(i: Int, x: Double, y: Double): Boolean =
+        insideLocal(i, localT(i, x, y), localS(i, x, y))
+
+    /** Doc point (x, y) projected onto `face` of rectangle i, clamped to
+     *  the face's extent, into outX / outY. */
+    private fun faceProject(i: Int, face: Int, x: Double, y: Double) {
+        var t = localT(i, x, y)
+        var s = localS(i, x, y)
         when (face) {
-            kFaceT0 -> { out[0] = 0f;   out[1] = qs.coerceIn(0f, sWidth) }
-            kFaceT1 -> { out[0] = sLen; out[1] = qs.coerceIn(0f, sWidth) }
-            kFaceS0 -> { out[0] = qt.coerceIn(0f, sLen); out[1] = 0f }
-            else    -> { out[0] = qt.coerceIn(0f, sLen); out[1] = sWidth }
+            kFaceT0 -> { t = 0.0;     s = s.coerceIn(0.0, rWid[i]) }
+            kFaceT1 -> { t = rLen[i]; s = s.coerceIn(0.0, rWid[i]) }
+            kFaceS0 -> { t = t.coerceIn(0.0, rLen[i]); s = 0.0 }
+            else    -> { t = t.coerceIn(0.0, rLen[i]); s = rWid[i] }
         }
+        outX = rOx[i] + t * rUx[i] + s * rNx[i]
+        outY = rOy[i] + t * rUy[i] + s * rNy[i]
     }
 
-    /** Liang-Barsky clip of the segment (pt, ps) to (qt, qs) against the
-     *  body [0, len] x [0, width]. Returns the face it enters through
-     *  when the segment passes through the body's interior (not merely
-     *  along a face or through a corner), else -1. */
-    private fun blockingFace(pt: Float, ps: Float, qt: Float, qs: Float): Int {
+    /** The first rectangle the segment p -> q enters, into hitRect /
+     *  hitFace. False if the way is clear. */
+    private fun firstBlock(px: Double, py: Double, qx: Double, qy: Double): Boolean {
+        var best = -1; var bestFace = -1; var bestU = Double.MAX_VALUE
+        for (i in 0 until nRects) {
+            val face = blockingFace(i, px, py, qx, qy)
+            if (face >= 0 && hitU < bestU) { best = i; bestFace = face; bestU = hitU }
+        }
+        hitRect = best; hitFace = bestFace
+        return best >= 0
+    }
+
+    /** Move the pen from (penX, penY) towards raw (qx, qy). */
+    private fun stepSolid(qx: Double, qy: Double) {
+        if (!firstBlock(penX, penY, qx, qy)) { penX = qx; penY = qy; return }
+        // Slide: the raw point projected onto the face it hit.
+        val i = hitRect
+        faceProject(i, hitFace, qx, qy)
+        var cx = outX; var cy = outY
+        // The square's inside corner: the slide along this arm runs into
+        // the other one. Stop on that arm's face instead.
+        for (j in 0 until nRects) {
+            if (j == i) continue
+            val f = blockingFace(j, penX, penY, cx, cy)
+            if (f >= 0) { faceProject(j, f, cx, cy); cx = outX; cy = outY }
+        }
+        // Past the face's end (rounding an outside corner): if the rest
+        // of the way is clear, the pen gets there.
+        if (!firstBlock(cx, cy, qx, qy)) { penX = qx; penY = qy }
+        else { penX = cx; penY = cy }
+    }
+
+    /** Liang-Barsky clip of the doc segment p -> q against rectangle i.
+     *  Returns the face it enters through when the segment passes
+     *  through the interior (not merely along a face or through a
+     *  corner), else -1; hitU is the entry parameter. */
+    private fun blockingFace(i: Int, px: Double, py: Double,
+                             qx: Double, qy: Double): Int {
+        val pt = localT(i, px, py); val ps = localS(i, px, py)
+        val qt = localT(i, qx, qy); val qs = localS(i, qx, qy)
+        val len = rLen[i]; val wid = rWid[i]
         val dt = qt - pt
         val ds = qs - ps
-        var u0 = 0f
-        var u1 = 1f
+        var u0 = 0.0
+        var u1 = 1.0
         var face = -1
         // Each constraint is p * u <= q. Reused scratch: this runs per pen
         // sample, so no allocation here.
         val ps4 = lbP; val qs4 = lbQ
         ps4[0] = -dt; ps4[1] = dt; ps4[2] = -ds; ps4[3] = ds
-        qs4[0] = pt; qs4[1] = sLen - pt; qs4[2] = ps; qs4[3] = sWidth - ps
-        for (i in 0 until 4) {
-            val p = ps4[i]
-            val q = qs4[i]
-            if (p == 0f) {
-                if (q < 0f) return -1          // parallel and outside
+        qs4[0] = pt; qs4[1] = len - pt; qs4[2] = ps; qs4[3] = wid - ps
+        for (k in 0 until 4) {
+            val p = ps4[k]
+            val q = qs4[k]
+            if (p == 0.0) {
+                if (q < 0.0) return -1          // parallel and outside
                 continue
             }
             val r = q / p
-            if (p < 0f) {
-                if (r >= u0) { u0 = r; face = i }
+            if (p < 0.0) {
+                if (r >= u0) { u0 = r; face = k }
             } else if (r < u1) {
                 u1 = r
             }
             if (u0 > u1) return -1
         }
-        if (u1 - u0 <= 1e-6f) return -1
+        if (u1 - u0 <= 1e-9) return -1
         // Grazing along a face or clipping a corner never enters the
         // interior; test the middle of the clipped span.
-        val um = (u0 + u1) * 0.5f
-        if (!insideBody(pt + dt * um, ps + ds * um)) return -1
+        val um = (u0 + u1) * 0.5
+        if (!insideLocal(i, pt + dt * um, ps + ds * um)) return -1
         if (face < 0) {
             // Started inside (can't normally happen): nearest face.
-            val dA = ps; val dB = sWidth - ps; val d0 = pt; val d1 = sLen - pt
+            val dA = ps; val dB = wid - ps; val d0 = pt; val d1 = len - pt
             face = when (minOf(minOf(dA, dB), minOf(d0, d1))) {
                 d0 -> kFaceT0; d1 -> kFaceT1; dA -> kFaceS0; else -> kFaceS1
             }
         }
+        hitU = u0
         return face
     }
 
     private companion object {
         // Face ids match the Liang-Barsky constraint order:
-        // t >= 0, t <= len, s >= 0 (edge A), s <= width (edge B).
+        // t >= 0, t <= len, s >= 0, s <= width.
         const val kFaceT0 = 0
         const val kFaceT1 = 1
         const val kFaceS0 = 2
         const val kFaceS1 = 3
-        const val kEps = 1e-3f
+        const val kEps = 1e-6
     }
 
     // ---- Persistence -----------------------------------------------------
@@ -312,7 +446,12 @@ class Guides {
                "ruler_width=${r.width}\n" +
                "compass=${if (c.visible) 1 else 0}\n" +
                "compass_cx=${c.cx}\ncompass_cy=${c.cy}\n" +
-               "compass_r=${c.radius}\ncompass_handle=${c.handleAngle}\n"
+               "compass_r=${c.radius}\ncompass_handle=${c.handleAngle}\n" +
+               "square=${if (square.visible) 1 else 0}\n" +
+               "square_cx=${square.cx}\nsquare_cy=${square.cy}\n" +
+               "square_angle=${square.angle}\n" +
+               "square_len1=${square.len1}\nsquare_len2=${square.len2}\n" +
+               "square_width=${square.width}\n"
     }
 
     /** Reset to "nothing placed", then apply whatever keys `text` has. */
@@ -321,6 +460,9 @@ class Guides {
         ruler.width = RulerGuide.kDefaultWidthDoc
         compass.visible = false; compass.cx = 0f; compass.cy = 0f
         compass.radius = 0f; compass.handleAngle = 0f
+        square.visible = false; square.cx = 0f; square.cy = 0f; square.angle = 0f
+        square.len1 = 0f; square.len2 = 0f
+        square.width = RulerGuide.kDefaultWidthDoc
         if (text == null) return
         for (line in text.lines()) {
             val eq = line.indexOf('=')
@@ -340,11 +482,19 @@ class Guides {
                 "compass_cy"     -> f?.let { compass.cy = it }
                 "compass_r"      -> f?.let { compass.radius = maxOf(0f, it) }
                 "compass_handle" -> f?.let { compass.handleAngle = it }
+                "square"         -> square.visible = raw == "1"
+                "square_cx"      -> f?.let { square.cx = it }
+                "square_cy"      -> f?.let { square.cy = it }
+                "square_angle"   -> f?.let { square.angle = it }
+                "square_len1"    -> f?.let { square.len1 = maxOf(0f, it) }
+                "square_len2"    -> f?.let { square.len2 = maxOf(0f, it) }
+                "square_width"   -> f?.let { if (it > 1f) square.width = it }
             }
         }
         // A degenerate saved guide is as good as none.
         if (ruler.length < 1f) ruler.visible = false
         if (compass.radius < 1f) compass.visible = false
+        if (!square.valid) square.visible = false
     }
 }
 
@@ -361,11 +511,15 @@ class GuideOverlayView(
     private val viewScale: () -> Float,
     /** Ruler grip centre (doc-px) into the array; false = no grip now. */
     private val rulerGrip: (FloatArray) -> Boolean = { false },
+    /** Square grip centre (doc-px) into the array; false = no grip now. */
+    private val squareGrip: (FloatArray) -> Boolean = { false },
 ) : View(context) {
 
     /** Draw the editing handles (ruler ends, compass centre / radius
      *  knob). True while the matching guide tool is active. */
     var showRulerHandles = false
+        set(v) { if (field != v) { field = v; invalidate() } }
+    var showSquareHandles = false
         set(v) { if (field != v) { field = v; invalidate() } }
     var showCompassHandles = false
         set(v) { if (field != v) { field = v; invalidate() } }
@@ -412,6 +566,7 @@ class GuideOverlayView(
 
     override fun onDraw(canvas: Canvas) {
         if (guides.ruler.visible) drawRuler(canvas)
+        if (guides.square.visible) drawSquare(canvas)
         if (guides.compass.visible) drawCompass(canvas)
     }
 
@@ -451,26 +606,8 @@ class GuideOverlayView(
         drawInsetEdge(canvas, r.x1, r.y1, r.x1 + nx * w, r.y1 + ny * w,
                       -ux * inset, -uy * inset)
 
-        // Ticks along edge A, measured from p0, into the body. Pitch
-        // coarsens as you zoom out so they never smear into a band.
-        val scale = viewScale()
-        var pitch = 10f
-        while (pitch * scale < 6f * density && pitch < 1e6f) pitch *= 5f
-        val major = pitch * 10f
-        val mid = pitch * 5f
-        tickPaint.strokeWidth = 0.8f * density
-        val n = floor(len / pitch).toInt()
-        for (i in 0..n) {
-            val t = i * pitch
-            val tl = when {
-                isMultiple(t, major) -> w * 0.45f
-                isMultiple(t, mid)   -> w * 0.30f
-                else                 -> w * 0.16f
-            }
-            docToView(r.x0 + ux * t, r.y0 + uy * t, p)
-            docToView(r.x0 + ux * t + nx * tl, r.y0 + uy * t + ny * tl, q)
-            canvas.drawLine(p[0], p[1], q[0], q[1], tickPaint)
-        }
+        // Ticks along edge A, measured from p0, into the body.
+        drawTicks(canvas, r.x0, r.y0, ux, uy, nx, ny, len, w)
 
         if (showRulerHandles) {
             drawHandle(canvas, r.x0, r.y0)
@@ -489,35 +626,139 @@ class GuideOverlayView(
 
     private val gripDoc = FloatArray(2)
 
-    /** The pen grip: a paper disc with a double arrow across the ruler
-     *  (the direction it slides in hatch steps). */
+    /** The ruler's pen grip: a paper disc with a double arrow across the
+     *  ruler (the direction it slides in hatch steps). */
     private fun drawRulerGrip(canvas: Canvas, nx: Float, ny: Float) {
         if (!rulerGrip(gripDoc)) return
-        docToView(gripDoc[0], gripDoc[1], p)
+        drawGripDisc(canvas, gripDoc[0], gripDoc[1])
+        drawGripArrow(canvas, gripDoc[0], gripDoc[1], nx, ny)
+    }
+
+    private fun drawGripDisc(canvas: Canvas, gx: Float, gy: Float) {
+        docToView(gx, gy, p)
+        val rad = kGripDrawDp * density
+        canvas.drawCircle(p[0], p[1], rad, handleFill)
+        edgePaint.strokeWidth = 1.4f * density
+        canvas.drawCircle(p[0], p[1], rad, edgePaint)
+    }
+
+    /** Double-headed arrow through a grip at doc (gx, gy), along the doc
+     *  direction (dx, dy). */
+    private fun drawGripArrow(canvas: Canvas, gx: Float, gy: Float,
+                              dx: Float, dy: Float) {
+        docToView(gx, gy, p)
         val cx = p[0]; val cy = p[1]
-        // View-space direction of the ruler normal.
-        docToView(gripDoc[0] + nx, gripDoc[1] + ny, q)
+        docToView(gx + dx, gy + dy, q)
         var vx = q[0] - cx; var vy = q[1] - cy
         val vl = kotlin.math.sqrt(vx * vx + vy * vy)
         if (vl < 1e-6f) return
         vx /= vl; vy /= vl
         val rad = kGripDrawDp * density
-        canvas.drawCircle(cx, cy, rad, handleFill)
         edgePaint.strokeWidth = 1.4f * density
-        canvas.drawCircle(cx, cy, rad, edgePaint)
-        // Double arrow along the normal.
         val arm = rad * 0.6f
         val head = rad * 0.28f
         val ax = vx * arm; val ay = vy * arm
         canvas.drawLine(cx - ax, cy - ay, cx + ax, cy + ay, edgePaint)
         val px = -vy * head; val py = vx * head
-        for (sgn in floatArrayOf(1f, -1f)) {
+        for (sgn in gripSigns) {
             val tx = cx + ax * sgn; val ty = cy + ay * sgn
             val bx = tx - vx * head * sgn; val by = ty - vy * head * sgn
             canvas.drawLine(tx, ty, bx + px, by + py, edgePaint)
             canvas.drawLine(tx, ty, bx - px, by - py, edgePaint)
         }
     }
+    private val gripSigns = floatArrayOf(1f, -1f)
+
+    /** Ticks along a working edge from doc (ox, oy) in direction u for
+     *  `len`, drawn into the body along n. Pitch coarsens as you zoom
+     *  out so they never smear into a band. */
+    private fun drawTicks(canvas: Canvas, ox: Float, oy: Float,
+                          ux: Float, uy: Float, nx: Float, ny: Float,
+                          len: Float, w: Float) {
+        val scale = viewScale()
+        var pitch = 10f
+        while (pitch * scale < 6f * density && pitch < 1e6f) pitch *= 5f
+        val major = pitch * 10f
+        val mid = pitch * 5f
+        tickPaint.strokeWidth = 0.8f * density
+        val n = floor(len / pitch).toInt()
+        for (i in 0..n) {
+            val t = i * pitch
+            val tl = when {
+                isMultiple(t, major) -> w * 0.45f
+                isMultiple(t, mid)   -> w * 0.30f
+                else                 -> w * 0.16f
+            }
+            docToView(ox + ux * t, oy + uy * t, p)
+            docToView(ox + ux * t + nx * tl, oy + uy * t + ny * tl, q)
+            canvas.drawLine(p[0], p[1], q[0], q[1], tickPaint)
+        }
+    }
+
+    /** The square: an L-shaped body, both outer edges ticked from the
+     *  corner. Same look as the ruler. */
+    private fun drawSquare(canvas: Canvas) {
+        val g = guides.square
+        if (!g.valid) return
+        val ux = g.ux; val uy = g.uy; val nx = g.nx; val ny = g.ny
+        val w = g.width
+        val l1 = g.len1; val l2 = g.len2
+        // Outline in local (t, s): corner, along arm 1, back along its
+        // inner edge to the inside corner, down arm 2, back to the corner.
+        // A short arm (shorter than the body is wide) just clamps.
+        val a1 = maxOf(l1, w); val a2 = maxOf(l2, w)
+        sqT[0] = 0f; sqS[0] = 0f
+        sqT[1] = a1; sqS[1] = 0f
+        sqT[2] = a1; sqS[2] = w
+        sqT[3] = w;  sqS[3] = w
+        sqT[4] = w;  sqS[4] = a2
+        sqT[5] = 0f; sqS[5] = a2
+        path.reset()
+        for (i in 0 until 6) {
+            docToView(g.cx + ux * sqT[i] + nx * sqS[i],
+                      g.cy + uy * sqT[i] + ny * sqS[i], p)
+            if (i == 0) path.moveTo(p[0], p[1]) else path.lineTo(p[0], p[1])
+        }
+        path.close()
+        canvas.drawPath(path, bodyFill)
+
+        // Edges, inset into the body like the ruler's so none of the
+        // outline lies over the drawing side.
+        edgePaint.strokeWidth = 0.8f * density
+        val inset = edgePaint.strokeWidth * 0.5f / viewScale().coerceAtLeast(1e-3f)
+        for (i in 0 until 6) {
+            val j = (i + 1) % 6
+            // Inward normal of edge i -> j for this winding (t right, s
+            // down in local terms): rotate the edge direction a quarter
+            // turn towards the interior.
+            val et = sqT[j] - sqT[i]; val es = sqS[j] - sqS[i]
+            val el = kotlin.math.sqrt(et * et + es * es)
+            if (el < 1e-3f) continue
+            val it = -es / el * inset; val isd = et / el * inset
+            val ox = ux * it + nx * isd; val oy = uy * it + ny * isd
+            drawInsetEdge(canvas,
+                g.cx + ux * sqT[i] + nx * sqS[i], g.cy + uy * sqT[i] + ny * sqS[i],
+                g.cx + ux * sqT[j] + nx * sqS[j], g.cy + uy * sqT[j] + ny * sqS[j],
+                ox, oy)
+        }
+
+        // Both outer edges are working edges, measured from the corner.
+        drawTicks(canvas, g.cx, g.cy, ux, uy, nx, ny, l1, w)
+        drawTicks(canvas, g.cx, g.cy, nx, ny, ux, uy, l2, w)
+
+        if (showSquareHandles) {
+            drawHandle(canvas, g.cx, g.cy)
+            drawHandle(canvas, g.end1X, g.end1Y)
+            drawHandle(canvas, g.end2X, g.end2Y)
+        }
+        if (squareGrip(gripDoc)) {
+            drawGripDisc(canvas, gripDoc[0], gripDoc[1])
+            drawGripArrow(canvas, gripDoc[0], gripDoc[1], ux, uy)
+            drawGripArrow(canvas, gripDoc[0], gripDoc[1], nx, ny)
+        }
+    }
+    private val sqT = FloatArray(6)
+    private val sqS = FloatArray(6)
 
     private fun isMultiple(t: Float, m: Float): Boolean {
         val k = t / m
