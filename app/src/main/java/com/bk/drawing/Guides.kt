@@ -99,14 +99,15 @@ class CompassGuide {
 }
 
 /** Square (right-angle ruler, like the head of a drafting machine): two
- *  arms meeting at a corner. Arm 1 runs from the corner along `angle`
- *  for `len1`; arm 2 runs along the perpendicular (n = (-u.y, u.x), y
- *  down) for `len2`. Both bodies are `width` wide and lie inside the
- *  angle, so the two OUTER edges are the lines through the corner along
- *  u and n — snap the corner to a point and both working edges pass
- *  through it — and the inner edges meet at the inside corner. The
- *  mirror-image square is the same thing with the arm lengths swapped
- *  and a quarter turn, so there is no separate flip. */
+ *  arms meeting at a corner. (cx, cy) is the INSIDE corner — the one
+ *  that gets used, so it is the anchor that snaps and that the square
+ *  turns about. The inner edge of arm 1 runs from it along `angle` for
+ *  `len1`; the inner edge of arm 2 runs along the perpendicular
+ *  (n = (-u.y, u.x), y down) for `len2`. The bodies are `width` wide and
+ *  lie outside the angle, so the outer edges meet at the outer corner
+ *  (-width, -width) in the (u, n) frame. The mirror-image square is the
+ *  same thing with the arm lengths swapped and a quarter turn, so there
+ *  is no separate flip. */
 class SquareGuide {
     var visible = false
     var cx = 0f; var cy = 0f
@@ -118,30 +119,33 @@ class SquareGuide {
     val uy: Float get() = sin(angle)
     val nx: Float get() = -sin(angle)
     val ny: Float get() = cos(angle)
+    /** Far ends of the two inner edges. */
     val end1X: Float get() = cx + ux * len1
     val end1Y: Float get() = cy + uy * len1
     val end2X: Float get() = cx + nx * len2
     val end2Y: Float get() = cy + ny * len2
+    val outerX: Float get() = cx - (ux + nx) * width
+    val outerY: Float get() = cy - (uy + ny) * width
     val valid: Boolean get() = len1 >= 1f && len2 >= 1f
 
-    /** (t, s) of a doc point along arm 1 / arm 2 from the corner. */
+    /** (t, s) of a doc point along arm 1 / arm 2 from the inside corner. */
     fun localT(px: Float, py: Float): Float = (px - cx) * ux + (py - cy) * uy
     fun localS(px: Float, py: Float): Float = (px - cx) * nx + (py - cy) * ny
 
     /** Is local (t, s) on either arm's body, grown by `slop`? */
     fun containsLocal(t: Float, s: Float, slop: Float = 0f): Boolean =
-        (t >= -slop && t <= len1 + slop && s >= -slop && s <= width + slop) ||
-        (t >= -slop && t <= width + slop && s >= -slop && s <= len2 + slop)
+        (t >= -width - slop && t <= len1 + slop && s >= -width - slop && s <= slop) ||
+        (t >= -width - slop && t <= slop && s >= -width - slop && s <= len2 + slop)
 
     /** Doc-px distance to the L-shaped body (0 inside). */
     fun distanceTo(px: Float, py: Float): Float {
         val t = localT(px, py); val s = localS(px, py)
-        fun rectDist(t1: Float, s1: Float): Float {
-            val dt = when { t < 0f -> -t; t > t1 -> t - t1; else -> 0f }
-            val ds = when { s < 0f -> -s; s > s1 -> s - s1; else -> 0f }
+        fun rectDist(t0: Float, t1: Float, s0: Float, s1: Float): Float {
+            val dt = when { t < t0 -> t0 - t; t > t1 -> t - t1; else -> 0f }
+            val ds = when { s < s0 -> s0 - s; s > s1 -> s - s1; else -> 0f }
             return hypot(dt, ds)
         }
-        return minOf(rectDist(len1, width), rectDist(width, len2))
+        return minOf(rectDist(-width, len1, -width, 0f), rectDist(-width, 0f, -width, len2))
     }
 
     /** Arm 1's direction as a display angle: degrees in [0, 360),
@@ -239,10 +243,13 @@ class Guides {
             nRects = 1
             beginSolid(x, y)
         } else if (best == dSquare) {
-            // Arm 1: corner along u, body towards +n. Arm 2: corner along
-            // n, body towards +u.
-            setRect(0, q.cx, q.cy, q.ux, q.uy, q.nx, q.ny, q.len1, q.width)
-            setRect(1, q.cx, q.cy, q.nx, q.ny, q.ux, q.uy, q.len2, q.width)
+            // Both arms start at the outer corner. Arm 1 runs along u
+            // with its body towards +n (up to the inner edge); arm 2 runs
+            // along n with its body towards +u.
+            setRect(0, q.outerX, q.outerY, q.ux, q.uy, q.nx, q.ny,
+                    q.len1 + q.width, q.width)
+            setRect(1, q.outerX, q.outerY, q.nx, q.ny, q.ux, q.uy,
+                    q.len2 + q.width, q.width)
             nRects = 2
             beginSolid(x, y)
         } else {
@@ -451,7 +458,8 @@ class Guides {
                "square_cx=${square.cx}\nsquare_cy=${square.cy}\n" +
                "square_angle=${square.angle}\n" +
                "square_len1=${square.len1}\nsquare_len2=${square.len2}\n" +
-               "square_width=${square.width}\n"
+               "square_width=${square.width}\n" +
+               "square_ref=inner\n"
     }
 
     /** Reset to "nothing placed", then apply whatever keys `text` has. */
@@ -464,6 +472,7 @@ class Guides {
         square.len1 = 0f; square.len2 = 0f
         square.width = RulerGuide.kDefaultWidthDoc
         if (text == null) return
+        var squareRefInner = false
         for (line in text.lines()) {
             val eq = line.indexOf('=')
             if (eq <= 0) continue
@@ -489,11 +498,21 @@ class Guides {
                 "square_len1"    -> f?.let { square.len1 = maxOf(0f, it) }
                 "square_len2"    -> f?.let { square.len2 = maxOf(0f, it) }
                 "square_width"   -> f?.let { if (it > 1f) square.width = it }
+                "square_ref"     -> squareRefInner = raw == "inner"
             }
         }
         // A degenerate saved guide is as good as none.
         if (ruler.length < 1f) ruler.visible = false
         if (compass.radius < 1f) compass.visible = false
+        if (!squareRefInner && square.len1 > 0f) {
+            // Saved by the first build of the square, where (cx, cy) was
+            // the outer corner and the lengths were the outer edges.
+            // Same body, re-expressed from the inside corner.
+            val w = square.width
+            square.cx += (square.ux + square.nx) * w
+            square.cy += (square.uy + square.ny) * w
+            square.len1 -= w; square.len2 -= w
+        }
         if (!square.valid) square.visible = false
     }
 }
@@ -513,6 +532,8 @@ class GuideOverlayView(
     private val rulerGrip: (FloatArray) -> Boolean = { false },
     /** Square grip centre (doc-px) into the array; false = no grip now. */
     private val squareGrip: (FloatArray) -> Boolean = { false },
+    /** Square rotate knob centre (doc-px) into the array; false = none. */
+    private val squareKnob: (FloatArray) -> Boolean = { false },
 ) : View(context) {
 
     /** Draw the editing handles (ruler ends, compass centre / radius
@@ -671,10 +692,12 @@ class GuideOverlayView(
 
     /** Ticks along a working edge from doc (ox, oy) in direction u for
      *  `len`, drawn into the body along n. Pitch coarsens as you zoom
-     *  out so they never smear into a band. */
+     *  out so they never smear into a band. `reach` scales the tick
+     *  lengths (the square has ticks on both sides of each arm, so its
+     *  are shorter). */
     private fun drawTicks(canvas: Canvas, ox: Float, oy: Float,
                           ux: Float, uy: Float, nx: Float, ny: Float,
-                          len: Float, w: Float) {
+                          len: Float, w: Float, reach: Float = 1f) {
         val scale = viewScale()
         var pitch = 10f
         while (pitch * scale < 6f * density && pitch < 1e6f) pitch *= 5f
@@ -684,7 +707,7 @@ class GuideOverlayView(
         val n = floor(len / pitch).toInt()
         for (i in 0..n) {
             val t = i * pitch
-            val tl = when {
+            val tl = reach * when {
                 isMultiple(t, major) -> w * 0.45f
                 isMultiple(t, mid)   -> w * 0.30f
                 else                 -> w * 0.16f
@@ -695,24 +718,24 @@ class GuideOverlayView(
         }
     }
 
-    /** The square: an L-shaped body, both outer edges ticked from the
-     *  corner. Same look as the ruler. */
+    /** The square: an L-shaped body with scales on all four long edges —
+     *  the inner ones measured from the inside corner, the outer ones
+     *  from the outer corner. Same look as the ruler. */
     private fun drawSquare(canvas: Canvas) {
         val g = guides.square
         if (!g.valid) return
         val ux = g.ux; val uy = g.uy; val nx = g.nx; val ny = g.ny
         val w = g.width
         val l1 = g.len1; val l2 = g.len2
-        // Outline in local (t, s): corner, along arm 1, back along its
-        // inner edge to the inside corner, down arm 2, back to the corner.
-        // A short arm (shorter than the body is wide) just clamps.
-        val a1 = maxOf(l1, w); val a2 = maxOf(l2, w)
-        sqT[0] = 0f; sqS[0] = 0f
-        sqT[1] = a1; sqS[1] = 0f
-        sqT[2] = a1; sqS[2] = w
-        sqT[3] = w;  sqS[3] = w
-        sqT[4] = w;  sqS[4] = a2
-        sqT[5] = 0f; sqS[5] = a2
+        // Outline in local (t, s) from the inside corner: outer corner,
+        // along arm 1's outer edge, its end, back along the inner edge to
+        // the inside corner, down arm 2's inner edge, its end.
+        sqT[0] = -w; sqS[0] = -w
+        sqT[1] = l1; sqS[1] = -w
+        sqT[2] = l1; sqS[2] = 0f
+        sqT[3] = 0f; sqS[3] = 0f
+        sqT[4] = 0f; sqS[4] = l2
+        sqT[5] = -w; sqS[5] = l2
         path.reset()
         for (i in 0 until 6) {
             docToView(g.cx + ux * sqT[i] + nx * sqS[i],
@@ -742,20 +765,58 @@ class GuideOverlayView(
                 ox, oy)
         }
 
-        // Both outer edges are working edges, measured from the corner.
-        drawTicks(canvas, g.cx, g.cy, ux, uy, nx, ny, l1, w)
-        drawTicks(canvas, g.cx, g.cy, nx, ny, ux, uy, l2, w)
+        // Scales. Inner edges from the inside corner, ticks pointing out
+        // into the body; outer edges from the outer corner, ticks
+        // pointing in. Shortened so the two rows on an arm don't meet.
+        val reach = 0.6f
+        drawTicks(canvas, g.cx, g.cy, ux, uy, -nx, -ny, l1, w, reach)
+        drawTicks(canvas, g.cx, g.cy, nx, ny, -ux, -uy, l2, w, reach)
+        val ox0 = g.outerX; val oy0 = g.outerY
+        drawTicks(canvas, ox0, oy0, ux, uy, nx, ny, l1 + w, w, reach)
+        drawTicks(canvas, ox0, oy0, nx, ny, ux, uy, l2 + w, w, reach)
 
         if (showSquareHandles) {
             drawHandle(canvas, g.cx, g.cy)
             drawHandle(canvas, g.end1X, g.end1Y)
             drawHandle(canvas, g.end2X, g.end2Y)
+            if (squareKnob(gripDoc)) drawRotateKnob(canvas, gripDoc[0], gripDoc[1], g)
         }
         if (squareGrip(gripDoc)) {
             drawGripDisc(canvas, gripDoc[0], gripDoc[1])
             drawGripArrow(canvas, gripDoc[0], gripDoc[1], ux, uy)
             drawGripArrow(canvas, gripDoc[0], gripDoc[1], nx, ny)
         }
+    }
+
+    /** The rotate knob: a stalk from the outer corner to a ringed disc
+     *  with a curved arrow, so it reads as "turn" and not as one more
+     *  drag-to-resize handle. */
+    private fun drawRotateKnob(canvas: Canvas, kx: Float, ky: Float, g: SquareGuide) {
+        docToView(g.outerX, g.outerY, p)
+        docToView(kx, ky, q)
+        handleRing.strokeWidth = 1.2f * density
+        canvas.drawLine(p[0], p[1], q[0], q[1], handleRing)
+        val rad = kKnobDrawDp * density
+        canvas.drawCircle(q[0], q[1], rad, handleFill)
+        handleRing.strokeWidth = 1.6f * density
+        canvas.drawCircle(q[0], q[1], rad, handleRing)
+        // Three-quarter arc with an arrowhead, drawn as short chords.
+        val ar = rad * 0.52f
+        val cx = q[0]; val cy = q[1]
+        handleRing.strokeWidth = 1.3f * density
+        var px = cx + ar; var py = cy
+        val steps = 14
+        for (i in 1..steps) {
+            val a = (i.toFloat() / steps) * 4.6f
+            val x = cx + ar * cos(a); val y = cy + ar * sin(a)
+            canvas.drawLine(px, py, x, y, handleRing)
+            px = x; py = y
+        }
+        val a = 4.6f
+        val tx = -sin(a); val ty = cos(a)          // direction of travel
+        val hl = rad * 0.34f
+        canvas.drawLine(px, py, px - (tx + ty * 0.8f) * hl, py - (ty - tx * 0.8f) * hl, handleRing)
+        canvas.drawLine(px, py, px - (tx - ty * 0.8f) * hl, py - (ty + tx * 0.8f) * hl, handleRing)
     }
     private val sqT = FloatArray(6)
     private val sqS = FloatArray(6)
@@ -808,5 +869,9 @@ class GuideOverlayView(
         /** Ruler grip: drawn radius and pen grab radius (dp). */
         const val kGripDrawDp = 13f
         const val kGripHitDp = 24f
+        /** Square rotate knob: drawn radius, and how far outside the
+         *  outer corner its centre sits (dp). */
+        const val kKnobDrawDp = 10f
+        const val kKnobOffsetDp = 26f
     }
 }

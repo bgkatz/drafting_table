@@ -2218,7 +2218,8 @@ class DrawingSurfaceView @JvmOverloads constructor(
     private enum class GuideDrag {
         NONE, RULER_NEW, RULER_END0, RULER_END1, RULER_BODY,
         COMPASS_NEW, COMPASS_CENTER, COMPASS_RADIUS,
-        SQUARE_NEW, SQUARE_CORNER, SQUARE_END1, SQUARE_END2, SQUARE_BODY
+        SQUARE_NEW, SQUARE_CORNER, SQUARE_END1, SQUARE_END2, SQUARE_BODY,
+        SQUARE_ROTATE
     }
     private var guideDrag = GuideDrag.NONE
     /** Live guide drag in progress (status bar shows a readout). */
@@ -2326,8 +2327,14 @@ class DrawingSurfaceView @JvmOverloads constructor(
             val d1 = viewDist(q.end1X, q.end1Y, event.x, event.y)
             val d2 = viewDist(q.end2X, q.end2Y, event.x, event.y)
             val dc = viewDist(q.cx, q.cy, event.x, event.y)
+            // The rotate knob first: it sits clear of the body, outside
+            // the outer corner, and nothing else is reachable through it.
+            if (squareKnobDoc(gTmp)
+                && viewDist(gTmp[0], gTmp[1], event.x, event.y) <= hit) {
+                return GuideDrag.SQUARE_ROTATE
+            }
             // Arm ends before the corner: with a short arm they overlap,
-            // and the corner can still be moved by dragging the body.
+            // and the square can still be moved by dragging the body.
             if (d1 <= hit && d1 <= d2) return GuideDrag.SQUARE_END1
             if (d2 <= hit) return GuideDrag.SQUARE_END2
             if (dc <= hit) return GuideDrag.SQUARE_CORNER
@@ -2337,6 +2344,23 @@ class DrawingSurfaceView @JvmOverloads constructor(
         }
         // Empty canvas: a drag lays down a new square, corner first.
         return GuideDrag.SQUARE_NEW
+    }
+
+    /** Centre of the square's rotate knob (doc-px) into out[0..1]: a
+     *  fixed screen distance outside the outer corner, on the diagonal
+     *  away from the inside corner. False unless the SQUARE tool is
+     *  active with a square showing. */
+    fun squareKnobDoc(out: FloatArray): Boolean {
+        val q = guides.square
+        if (currentTool != Tool.SQUARE || !q.visible || !q.valid) return false
+        val off = GuideOverlayView.kKnobOffsetDp * resources.displayMetrics.density /
+                  viewScale
+        // Unit vector from the inside corner towards the outer corner.
+        val dx = -(q.ux + q.nx) * 0.70710678f
+        val dy = -(q.uy + q.ny) * 0.70710678f
+        out[0] = q.outerX + dx * off
+        out[1] = q.outerY + dy * off
+        return true
     }
 
     /** Where a dragged arm end goes: a snap target if one is in reach,
@@ -2477,9 +2501,23 @@ class DrawingSurfaceView @JvmOverloads constructor(
                           (Math.PI / 2).toFloat()
                 q.len2 = len
             }
+            GuideDrag.SQUARE_ROTATE -> {
+                // Turn about the inside corner by however far the pen
+                // has swung around it; both arm lengths stay as they are.
+                val q = guides.square
+                val a0 = atan2(gDownY - gOrigAy, gDownX - gOrigAx)
+                val a1 = atan2(py - gOrigAy, px - gOrigAx)
+                var ang = gOrigAngle + (a1 - a0)
+                if (angleSnapEnabled) {
+                    val step = Math.toRadians(angleSnapStepDeg.toDouble()).toFloat()
+                    ang = kotlin.math.round(ang / step) * step
+                }
+                q.angle = ang
+            }
             GuideDrag.SQUARE_CORNER, GuideDrag.SQUARE_BODY -> {
-                // Move, angle and lengths fixed. The corner snaps first
-                // (both working edges pass through it), then either end.
+                // Move, angle and lengths fixed. The inside corner snaps
+                // first (both inner edges pass through it), then either
+                // arm end.
                 val q = guides.square
                 var ox = ddx; var oy = ddy
                 val e1x = gOrigAx + cos(gOrigAngle) * gOrigLen1
@@ -2573,8 +2611,8 @@ class DrawingSurfaceView @JvmOverloads constructor(
             Tool.SQUARE -> {
                 val q = guides.square
                 if (!q.valid) {
-                    // Corner a little up-left of centre, arm 1 to the
-                    // right and arm 2 down, as seen on screen.
+                    // Inside corner a little up-left of centre, arm 1 to
+                    // the right and arm 2 down, as seen on screen.
                     val l1 = minOf(visW, visH) * 0.4f
                     q.angle = -viewRotation
                     q.len1 = l1; q.len2 = l1 * 0.6f
@@ -2688,7 +2726,8 @@ class DrawingSurfaceView @JvmOverloads constructor(
         return true
     }
 
-    // The square's grip sits in the middle of its corner block. Dragging
+    // The square's grip sits in the middle of its corner block (between
+    // the inside and outer corners). Dragging
     // it moves the square with its angle fixed; with point snap on, the
     // movement along each arm steps by the grid pitch.
     private var gripOnSquare = false
@@ -2700,8 +2739,8 @@ class DrawingSurfaceView @JvmOverloads constructor(
         val q = guides.square
         if (!currentTool.isRasterStroke || !q.visible || !q.valid) return false
         val h = q.width * 0.5f
-        val gx = q.cx + (q.ux + q.nx) * h
-        val gy = q.cy + (q.uy + q.ny) * h
+        val gx = q.cx - (q.ux + q.nx) * h
+        val gy = q.cy - (q.uy + q.ny) * h
         if (!gripDragging && !docPointOnScreen(gx, gy)) return false
         out[0] = gx; out[1] = gy
         return true

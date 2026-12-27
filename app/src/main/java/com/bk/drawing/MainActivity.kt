@@ -444,7 +444,8 @@ class MainActivity : AppCompatActivity() {
             docToView = { x, y, out -> canvas.docToView(x, y, out) },
             viewScale = { canvas.currentViewScale },
             rulerGrip = { out -> canvas.rulerGripDoc(out) },
-            squareGrip = { out -> canvas.squareGripDoc(out) })
+            squareGrip = { out -> canvas.squareGripDoc(out) },
+            squareKnob = { out -> canvas.squareKnobDoc(out) })
         bodyContainer.addView(guideOverlay, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT))
