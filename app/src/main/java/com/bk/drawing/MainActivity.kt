@@ -53,6 +53,13 @@ class MainActivity : AppCompatActivity() {
     // and tint. We keep references so onToolChanged can flip selection
     // without rebuilding the rail.
     private val railToolTiles  = mutableMapOf<Tool, ImageView>()
+    // One tile for every straight-edge guide (ruler, square, ...): tap
+    // selects / shows / hides, long-press picks the shape. `edgeShape`
+    // is the Tool behind it right now. Not in railToolTiles, because two
+    // tools share it.
+    private lateinit var edgeRailTile: ImageView
+    private var edgeShape: Tool = Tool.RULER
+    private val kPrefEdgeShape = "edge_shape"
     private lateinit var pagesRailTile:  ImageView
     private lateinit var layersRailTile: ImageView
     private lateinit var colorRailTile:  ImageView
@@ -253,7 +260,7 @@ class MainActivity : AppCompatActivity() {
     // Tool-rail tile geometry. Sized so every tool fits on screen at
     // once — see toolTile() for the height budget. Adding a rail entry
     // eats ~40dp of the remaining headroom.
-    private val kRailTileSizeDp = 36
+    private val kRailTileSizeDp = 38
     private val kRailTilePadDp  = 6
     // Brush-alpha mapping: invert the dab-accumulation curve so the
     // slider position equals target *stroke* opacity (not per-dab α).
@@ -685,8 +692,7 @@ class MainActivity : AppCompatActivity() {
         rail.addView(makeRailToolTile(Tool.SHADE,   R.drawable.ic_shade,  "shade"))
         // Drafting guides. Tap selects the tool (and shows the guide);
         // tapping the active tile again shows / hides the guide.
-        rail.addView(makeRailGuideTile(Tool.RULER,   R.drawable.ic_ruler,   "ruler"))
-        rail.addView(makeRailGuideTile(Tool.SQUARE,  R.drawable.ic_square,  "square"))
+        rail.addView(makeEdgeRailTile())
         rail.addView(makeRailGuideTile(Tool.COMPASS, R.drawable.ic_compass, "compass"))
 
         rail.addView(railRule())
@@ -766,6 +772,64 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
+    private fun edgeShapeIcon(tool: Tool): Int =
+        if (tool == Tool.SQUARE) R.drawable.ic_square else R.drawable.ic_ruler
+
+    /** The straight-edge tile. Tap: select the tool and show the guide,
+     *  or show / hide it when already selected. Long-press: choose the
+     *  shape. New shapes only need an entry in showEdgeShapeMenu and an
+     *  icon — the rail doesn't grow. */
+    private fun makeEdgeRailTile(): ImageView {
+        // A guide already on the page (guides.txt may load before the
+        // rail is built) decides the shape; otherwise the last one used.
+        edgeShape = when {
+            guides.square.visible && !guides.ruler.visible -> Tool.SQUARE
+            guides.ruler.visible && !guides.square.visible -> Tool.RULER
+            prefs().getString(kPrefEdgeShape, "ruler") == "square" -> Tool.SQUARE
+            else -> Tool.RULER
+        }
+        if (edgeShape == Tool.SQUARE) guides.ruler.visible = false
+        else guides.square.visible = false
+        val tile = toolTile(edgeShapeIcon(edgeShape), "straight edge", isToggle = false) {
+            drawingView?.onGuideToolTapped(edgeShape)
+        } as ImageView
+        tile.setOnLongClickListener { showEdgeShapeMenu(it); true }
+        edgeRailTile = tile
+        return tile
+    }
+
+    private fun showEdgeShapeMenu(anchor: View) {
+        fun label(name: String, tool: Tool) = (if (edgeShape == tool) "● " else "○ ") + name
+        showPaperPopupMenu(anchor, listOf(
+            PaperMenuItem(label("Ruler", Tool.RULER))   { setEdgeShape(Tool.RULER) },
+            PaperMenuItem(label("Square", Tool.SQUARE)) { setEdgeShape(Tool.SQUARE) },
+        ))
+    }
+
+    /** Make `tool` the straight-edge shape: it replaces the other one on
+     *  the page (each keeps its own position for next time), and its
+     *  tool is selected so it can be placed straight away. */
+    private fun setEdgeShape(tool: Tool) {
+        edgeShape = tool
+        prefs().edit().putString(kPrefEdgeShape,
+            if (tool == Tool.SQUARE) "square" else "ruler").apply()
+        edgeRailTile.setImageResource(edgeShapeIcon(tool))
+        drawingView?.selectEdgeShape(tool)
+    }
+
+    /** Rail state for the guide tiles. Selected (red, bordered) = the
+     *  tool is active and its handles show. Activated (ink-blue icon, no
+     *  border) = the guide is on the page and constraining strokes, but
+     *  another tool is active. Neither = hidden. */
+    private fun refreshGuideTiles() {
+        if (!::edgeRailTile.isInitialized) return
+        val edgeOn = guides.ruler.visible || guides.square.visible
+        edgeRailTile.isActivated = edgeOn && !edgeRailTile.isSelected
+        railToolTiles[Tool.COMPASS]?.let {
+            it.isActivated = guides.compass.visible && !it.isSelected
+        }
+    }
+
     private fun makeRailGuideTile(tool: Tool, iconRes: Int, label: String): ImageView {
         val tile = toolTile(iconRes, label, isToggle = false) {
             drawingView?.onGuideToolTapped(tool)
@@ -787,13 +851,13 @@ class MainActivity : AppCompatActivity() {
      *
      * Geometry is sized so the whole rail fits the MovinkPad's 822dp
      * landscape height without scrolling — a rail you have to scroll
-     * hides tools and costs a gesture mid-sketch. The 24dp content box
-     * just fits the icons' 24dp intrinsic size, so this is as small as
-     * the tile goes without shrinking the glyphs; CENTER_INSIDE never upscales, so the
+     * hides tools and costs a gesture mid-sketch. The 26dp content box
+     * still exceeds the icons' 24dp intrinsic size, so trimming the
+     * tile trims dead space only; CENTER_INSIDE never upscales, so the
      * glyphs render at exactly the same size they did at 44dp.
-     * Budget: 18 tiles x 38dp pitch + rules/labels ~= 770dp. (The tile
-     * went from 38dp to 36dp when the square was added; at 6dp padding
-     * that leaves exactly the 24dp the icons need.)
+     * Budget: 17 tiles x 40dp pitch + rules/labels ~= 765dp. The ruler
+     * and square share one tile (long-press picks the shape) so new
+     * straight-edge shapes don't add to this.
      */
     private fun toolTile(iconRes: Int, label: String,
                          isToggle: Boolean,
@@ -806,10 +870,15 @@ class MainActivity : AppCompatActivity() {
             setPadding(kRailTilePadDp.dp, kRailTilePadDp.dp,
                        kRailTilePadDp.dp, kRailTilePadDp.dp)
             contentDescription = label
+            // Selected: sienna. Activated (guide tiles only — the guide
+            // is showing but its tool isn't the active one): the ink-blue
+            // the guides themselves are drawn in.
             imageTintList = ColorStateList(
                 arrayOf(intArrayOf(android.R.attr.state_selected),
+                        intArrayOf(android.R.attr.state_activated),
                         intArrayOf()),
-                intArrayOf(getColor(R.color.hot), getColor(R.color.ink))
+                intArrayOf(getColor(R.color.hot), getColor(R.color.accent),
+                           getColor(R.color.ink))
             )
             isClickable = true
             isFocusable = true
@@ -828,7 +897,11 @@ class MainActivity : AppCompatActivity() {
     /** Reflect the active tool by toggling `isSelected` on the rail tiles. */
     private fun onToolChanged(tool: Tool) {
         for ((t, tile) in railToolTiles) tile.isSelected = (t == tool)
+        if (::edgeRailTile.isInitialized) {
+            edgeRailTile.isSelected = tool == Tool.RULER || tool == Tool.SQUARE
+        }
         currentToolMirror = tool
+        refreshGuideTiles()
         if (::guideOverlay.isInitialized) {
             guideOverlay.showRulerHandles   = tool == Tool.RULER
             guideOverlay.showSquareHandles  = tool == Tool.SQUARE
@@ -5152,6 +5225,26 @@ class MainActivity : AppCompatActivity() {
         val f = java.io.File(dir, kGuidesFile)
         val text = if (f.exists()) runCatching { f.readText() }.getOrNull() else null
         guides.load(text)
+        // One straight-edge shape at a time. A file with only one showing
+        // decides the tile's shape; one with both (written before the
+        // ruler and square shared a tile) keeps the tile's current shape.
+        if (guides.ruler.visible && guides.square.visible) {
+            if (edgeShape == Tool.SQUARE) guides.ruler.visible = false
+            else guides.square.visible = false
+        } else if (guides.square.visible) {
+            edgeShape = Tool.SQUARE
+        } else if (guides.ruler.visible) {
+            edgeShape = Tool.RULER
+        }
+        if (::edgeRailTile.isInitialized) {
+            edgeRailTile.setImageResource(edgeShapeIcon(edgeShape))
+            // Loading a document doesn't change the tool, but the tile's
+            // tap must act on the shape that's showing.
+            if (currentToolMirror == Tool.RULER || currentToolMirror == Tool.SQUARE) {
+                if (currentToolMirror != edgeShape) drawingView?.setTool(edgeShape)
+            }
+        }
+        refreshGuideTiles()
         if (::guideOverlay.isInitialized) guideOverlay.invalidate()
     }
 
@@ -5169,6 +5262,7 @@ class MainActivity : AppCompatActivity() {
     private fun onGuidesChanged(final: Boolean) {
         if (::guideOverlay.isInitialized) guideOverlay.invalidate()
         if (final) {
+            refreshGuideTiles()
             writeGuides()
             refreshAngleSnapStatus()
             return

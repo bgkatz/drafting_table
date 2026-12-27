@@ -2579,6 +2579,25 @@ class DrawingSurfaceView @JvmOverloads constructor(
             setGuideVisible(tool, true)
             placeGuideInView(tool)
         }
+        hideOtherEdge(tool)
+        onGuidesChanged?.invoke(true)
+    }
+
+    /** The ruler and the square share one rail tile and one slot on the
+     *  page: showing one puts the other away (it keeps its position). */
+    private fun hideOtherEdge(tool: Tool) {
+        if (tool == Tool.RULER && guides.ruler.visible) guides.square.visible = false
+        if (tool == Tool.SQUARE && guides.square.visible) guides.ruler.visible = false
+    }
+
+    /** The straight-edge tile's shape menu picked `tool` (RULER or
+     *  SQUARE): select it and show it, in place of the other shape. */
+    fun selectEdgeShape(tool: Tool) {
+        if (tool != Tool.RULER && tool != Tool.SQUARE) return
+        setTool(tool)
+        setGuideVisible(tool, true)
+        placeGuideInView(tool)
+        hideOtherEdge(tool)
         onGuidesChanged?.invoke(true)
     }
 
