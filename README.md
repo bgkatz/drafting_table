@@ -37,11 +37,13 @@ Claude Code generated Readme below:
 - Shade: draw an outline and the enclosed area fills as you go.
 - Eyedropper.
 
-**Ruler and compass**
+**Ruler, square and compass**
 - Ruler: a straight edge you place on the page. The pen can't cross it, so a stroke run along it comes out straight, with normal pressure response. Either long edge and both ends work.
+- Square: two straight edges at a right angle, like the head of a drafting machine. Move it by the inside corner, turn it with the knob at the outer corner, and change either arm's length by its end.
 - Compass: set a centre and radius, and strokes follow the circle.
-- With a drawing tool active, drag the grip on the ruler to slide it. With snap on it steps by the grid spacing, for evenly spaced hatching.
-- Both follow point snap and angle snap while you position them.
+- The ruler and square share one tool tile: long-press it to pick the shape. A blue icon means the guide is on the page while another tool is active; tap the tile to adjust it, tap again to hide it.
+- With a drawing tool active, drag the grip on the ruler or square to slide it. With snap on it steps by the grid spacing, for evenly spaced hatching.
+- All three follow point snap and angle snap while you position them.
 
 **Vector shapes and text**
 - Line, rectangle, circle, ellipse. Move, scale and rotate them after drawing.
@@ -100,7 +102,7 @@ app/src/main/
 ├── java/com/bk/drawing/
 │   ├── MainActivity.kt          panels, menus, dialogs, export
 │   ├── DrawingSurfaceView.kt    pen and touch input, pan / zoom
-│   ├── Guides.kt                ruler and compass
+│   ├── Guides.kt                ruler, square and compass
 │   ├── TextEditController.kt    text box editing
 │   ├── TextSupport.kt           fonts and text layout
 │   ├── ColorPicker*.kt          colour picker
